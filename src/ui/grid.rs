@@ -65,6 +65,36 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
 
     let mut header_events: Vec<HeaderEvent> = Vec::new();
     let mut row_events: Vec<RowEvent> = Vec::new();
+    // Horizontal geometry, recorded in the body pass (content space).
+    const HX_INVALID: (f32, f32) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    file.hscroll_x.resize(ncols + 1, HX_INVALID);
+    // Programmatic horizontal offset override (arrow-key edge scroll and
+    // drag past the edge): applied through the outer scroll area's
+    // horizontal_scroll_offset this frame only, so it never fights the
+    // user's own scrolling.
+    let mut offset_override: Option<f32> = None;
+    if let Some((col, right)) = file.scroll_to_col.take() {
+        if let Some((x0, x1)) = col_content_range(file, &visible_cols, col) {
+            let (_, span) = file.hscroll_offset_span;
+            // Excel: scroll just enough to reveal the new column.
+            offset_override = Some(edge_scroll_offset(x0, x1, span, right));
+        }
+    } else if file.drag_select.is_some() {
+        let (offset, span) = file.hscroll_offset_span;
+        if span > 0.0
+            && let Some(px) = ui.input(|i| i.pointer.latest_pos().map(|p| p.x))
+        {
+            let content_x = px - file.hscroll_screen_left + offset;
+            if content_x > offset + span - 10.0 {
+                offset_override = Some(offset + 40.0);
+            } else if content_x < offset + 10.0 {
+                offset_override = Some((offset - 40.0).max(0.0));
+            }
+        }
+    }
+    let mut vis_x = egui::Rangef::point(f32::NEG_INFINITY);
+    let mut scroll_geo: Option<(f32, f32, f32)> = None;
+    let mut outer_out: Option<egui::containers::scroll_area::ScrollAreaOutput<()>> = None;
     // Visible row range, filled during the body pass for page requests.
     let mut seen: Option<(usize, usize)> = None;
 
@@ -102,104 +132,136 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
             // the header row: egui_extras' own resize handles span only
             // the body rows (its `table_top` is captured below the
             // header), so header resize has to be implemented here.
-            let mut table = TableBuilder::new(ui)
-                .id_salt("pq-grid")
-                .striped(false)
-                .resizable(false)
-                .cell_layout(egui::Layout::left_to_right(Align::Center))
-                .column(Column::exact(ROWNUM_WIDTH))
-                .vscroll(true)
-                .animate_scrolling(false)
-                .auto_shrink([false, false]);
-            for &col in visible_cols.iter() {
-                let w = file
-                    .grid
-                    .col_widths
-                    .get(col)
-                    .copied()
-                    .unwrap_or(crate::data::model::DEFAULT_COL_WIDTH);
-                table = table.column(Column::exact(w).clip(true));
+            // The horizontal scroll area owns the x axis: the header is
+            // part of its content so it co-scrolls with the body (the
+            // header drawn on the panel itself would inflate the panel's
+            // max_rect to the content width, which made the scroll area
+            // believe nothing overflows).
+            let mut hscroll_area = egui::ScrollArea::new([true, false])
+                .id_salt("pq-hscroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .animated(false);
+            if let Some(o) = offset_override {
+                hscroll_area = hscroll_area.horizontal_scroll_offset(o);
             }
-            let table = match scroll_to {
-                Some(ScrollRequest::Center(idx)) => {
-                    table.scroll_to_row(idx as usize, Some(Align::Center))
+            outer_out = Some(hscroll_area.show(ui, |ui| {
+                let mut table = TableBuilder::new(ui)
+                    .id_salt("pq-grid")
+                    .striped(false)
+                    .resizable(false)
+                    .cell_layout(egui::Layout::left_to_right(Align::Center))
+                    .column(Column::exact(ROWNUM_WIDTH))
+                    .vscroll(true)
+                    .animate_scrolling(false)
+                    .auto_shrink([false, false]);
+                for &col in visible_cols.iter() {
+                    let w = file
+                        .grid
+                        .col_widths
+                        .get(col)
+                        .copied()
+                        .unwrap_or(crate::data::model::DEFAULT_COL_WIDTH);
+                    table = table.column(Column::exact(w).clip(true));
                 }
-                Some(ScrollRequest::Edge(idx, down)) => table.scroll_to_row(
-                    idx as usize,
-                    Some(if down { Align::Max } else { Align::Min }),
-                ),
-                None => table,
-            };
-
-            table
-                .header(HEADER_HEIGHT, {
-                    let events = &mut header_events;
-                    let visible = &visible_cols;
-                    let file = &mut *file;
-                    move |mut header| {
-                        header.col(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new("\u{25b2}#").color(theme::TEXT_DIM).size(11.0),
+                let table = match scroll_to {
+                    Some(ScrollRequest::Center(idx)) => {
+                        table.scroll_to_row(idx as usize, Some(Align::Center))
+                    }
+                    Some(ScrollRequest::Edge(idx, down)) => table.scroll_to_row(
+                        idx as usize,
+                        Some(if down { Align::Max } else { Align::Min }),
+                    ),
+                    None => table,
+                };
+                let _inner_scroll = table
+                    .header(HEADER_HEIGHT, {
+                        let events = &mut header_events;
+                        let visible = &visible_cols;
+                        let file = &mut *file;
+                        move |mut header| {
+                            header.col(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("\u{25b2}#")
+                                            .color(theme::TEXT_DIM)
+                                            .size(11.0),
+                                    );
+                                });
+                                // Separator between the row-number and first
+                                // data column, continuous with the body lines.
+                                let hr = ui.max_rect();
+                                let hx = hr.right() + ui.spacing().item_spacing.x * 0.5;
+                                ui.painter().line_segment(
+                                    [egui::pos2(hx, hr.top()), egui::pos2(hx, hr.bottom())],
+                                    ui.style().visuals.widgets.noninteractive.bg_stroke,
                                 );
                             });
-                            // Separator between the row-number and first
-                            // data column, continuous with the body lines.
-                            let hr = ui.max_rect();
-                            let hx = hr.right() + ui.spacing().item_spacing.x * 0.5;
-                            ui.painter().line_segment(
-                                [egui::pos2(hx, hr.top()), egui::pos2(hx, hr.bottom())],
-                                ui.style().visuals.widgets.noninteractive.bg_stroke,
-                            );
-                        });
-                        for &ci in visible.iter() {
-                            let col = &schema[ci];
-                            header.col(|ui| {
-                                draw_header_cell(
+                            for &ci in visible.iter() {
+                                let col = &schema[ci];
+                                header.col(|ui| {
+                                    draw_header_cell(
+                                        ui,
+                                        file,
+                                        events,
+                                        ci,
+                                        &col.name,
+                                        &sort_state,
+                                        filter_text.as_ref(),
+                                    );
+                                });
+                            }
+                        }
+                    })
+                    .body(|mut body| {
+                        // The viewport x-range in content coordinates (the
+                        // body's own space), for next frame's edge scrolling.
+                        vis_x = body.ui_mut().clip_rect().x_range();
+                        body.rows(theme::ROW_HEIGHT, total, |mut row| {
+                            let row_idx = row.index();
+                            // View position: addresses the cache; the true file
+                            // rowid comes from the fetched page.
+                            let pos = row_idx as u64;
+                            seen = Some(match seen {
+                                Some((lo, hi)) => (lo.min(row_idx), hi.max(row_idx)),
+                                None => (row_idx, row_idx),
+                            });
+                            // Row tint: any row inside the selection rect; the
+                            // head cell gets its own frame (see draw_cell).
+                            let row_selected =
+                                sel_rect.is_some_and(|(r0, r1, _, _)| pos >= r0 && pos <= r1);
+                            row.col(|ui| {
+                                draw_rownum_cell(
                                     ui,
                                     file,
-                                    events,
-                                    ci,
-                                    &col.name,
-                                    &sort_state,
-                                    filter_text.as_ref(),
+                                    &mut row_events,
+                                    sep_offsets,
+                                    pos,
+                                    row_selected,
                                 );
                             });
-                        }
-                    }
-                })
-                .body(|body| {
-                    body.rows(theme::ROW_HEIGHT, total, |mut row| {
-                        let row_idx = row.index();
-                        // View position: addresses the cache; the true file
-                        // rowid comes from the fetched page.
-                        let pos = row_idx as u64;
-                        seen = Some(match seen {
-                            Some((lo, hi)) => (lo.min(row_idx), hi.max(row_idx)),
-                            None => (row_idx, row_idx),
+                            for &col in visible_cols.iter() {
+                                row.col(|ui| {
+                                    draw_cell(ui, file, pos, col, sel_rect, sel_head);
+                                });
+                            }
                         });
-                        // Row tint: any row inside the selection rect; the
-                        // head cell gets its own frame (see draw_cell).
-                        let row_selected =
-                            sel_rect.is_some_and(|(r0, r1, _, _)| pos >= r0 && pos <= r1);
-                        row.col(|ui| {
-                            draw_rownum_cell(
-                                ui,
-                                file,
-                                &mut row_events,
-                                sep_offsets,
-                                pos,
-                                row_selected,
-                            );
-                        });
-                        for &col in visible_cols.iter() {
-                            row.col(|ui| {
-                                draw_cell(ui, file, pos, col, sel_rect, sel_head);
-                            });
-                        }
                     });
-                });
+            }));
         });
+
+    if let Some(out) = outer_out {
+        scroll_geo = Some((
+            out.state.clamped_offset().x,
+            out.inner_rect.width(),
+            out.inner_rect.left(),
+        ));
+    }
+    if let Some((offset, span, screen_left)) = scroll_geo {
+        file.hscroll_offset_span = (offset, span);
+        file.hscroll_screen_left = screen_left;
+        file.hscroll_view = (vis_x.min, vis_x.max);
+    }
 
     // Track the rendered row range for Excel-style edge scrolling.
     file.visible_rows = seen.map(|(lo, hi)| (lo as u64, hi as u64));
@@ -738,6 +800,70 @@ fn apply_row_events(
     }
 }
 
+/// Excel-style column edge scroll: scroll just enough to bring the
+/// column's content x-range into the viewport span (right moves reveal
+/// the column's right edge, left moves its left edge).
+fn edge_scroll_offset(x0: f32, x1: f32, span: f32, right: bool) -> f32 {
+    if right {
+        (x1 - span).max(0.0)
+    } else {
+        x0.max(0.0)
+    }
+}
+
+/// Content-space x-range of a grid column, from last frame's recorded
+/// cell geometry; synthesized by walking widths when the column was not
+/// visible last frame (scrolled out or beyond the edge).
+fn col_content_range(file: &FileState, visible_cols: &[usize], col: usize) -> Option<(f32, f32)> {
+    let invalid = |r: (f32, f32)| !(r.0.is_finite() && r.1.is_finite());
+    if let Some(r) = file.hscroll_x.get(col + 1)
+        && !invalid(*r)
+    {
+        return Some(*r);
+    }
+    // Nearest recorded column in the visible list, to anchor a walk.
+    // Nearest recorded column in the visible list anchors the walk; the
+    // stride between two adjacent recorded columns sizes the steps.
+    let target_pos_hint = match visible_cols.iter().position(|&c| c == col) {
+        Some(p) => p as i64,
+        None => return None,
+    };
+    let mut anchor: Option<(usize, (f32, f32))> = None; // (visible position, range)
+    let mut stride: Option<f32> = None;
+    for (vi, &c) in visible_cols.iter().enumerate() {
+        let r = match file.hscroll_x.get(c + 1) {
+            Some(r) if !invalid(*r) => *r,
+            _ => continue,
+        };
+        if let Some((_apos, ar)) = anchor
+            && stride.is_none()
+        {
+            stride = Some(r.0 - ar.0);
+        }
+        let better = match anchor {
+            None => true,
+            Some((apos, _)) => {
+                (vi as i64 - target_pos_hint).abs() < (apos as i64 - target_pos_hint).abs()
+            }
+        };
+        if better {
+            anchor = Some((vi, r));
+        }
+    }
+    let target_pos = target_pos_hint as usize;
+    let (apos, ar) = anchor?;
+    let dir = (target_pos as f32 - apos as f32).signum();
+    let stride = stride.unwrap_or((ar.1 - ar.0) + 16.0).abs().max(1.0) * dir;
+    let x0 = ar.0 + stride * (target_pos as f32 - apos as f32).abs();
+    let w = file
+        .grid
+        .col_widths
+        .get(col)
+        .copied()
+        .unwrap_or(crate::data::model::DEFAULT_COL_WIDTH);
+    Some((x0, x0 + w))
+}
+
 fn paint_row_bg(ui: &mut Ui, color: Color32) {
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, color);
@@ -752,4 +878,22 @@ fn empty_state(ui: &mut Ui, file: &mut crate::app::FileState) {
         };
         ui.label(RichText::new(msg).color(theme::TEXT_DIM).size(14.0));
     });
+}
+
+#[cfg(test)]
+mod hscroll_tests {
+    use super::*;
+
+    #[test]
+    fn edge_scroll_reveals_column_right_edge() {
+        // Viewport 847pt; column c5 spans 834..973: scrolling right must
+        // reveal its right edge.
+        assert!((edge_scroll_offset(834.0, 973.0, 847.0, true) - 126.0).abs() < 0.01);
+        // Fully visible column: no scroll (clamped to 0).
+        assert_eq!(edge_scroll_offset(100.0, 200.0, 847.0, true), 0.0);
+        // Left move: the column's left edge becomes the view's left edge.
+        assert!((edge_scroll_offset(300.0, 439.0, 847.0, false) - 300.0).abs() < 0.01);
+        // Column 0: already at the left edge.
+        assert_eq!(edge_scroll_offset(0.0, 139.0, 847.0, false), 0.0);
+    }
 }

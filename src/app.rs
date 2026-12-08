@@ -57,6 +57,21 @@ pub struct FileState {
     /// Set by an insert; the Located reply selects the new row's first
     /// cell. Plain undo jumps do not set it.
     pub pending_select: Option<u64>,
+    /// Column edge scrolling: (grid column, moving right) recorded by
+    /// move_selection; the draw pass resolves it against last frame's
+    /// column geometry and clears it.
+    pub scroll_to_col: Option<(usize, bool)>,
+    /// Per-frame horizontal geometry, in the table body's content space:
+    /// the x-range of each visible column (indexed by schema column) and
+    /// the viewport (clip) x-range. Recorded by the draw pass.
+    pub hscroll_x: Vec<(f32, f32)>,
+    pub hscroll_view: (f32, f32),
+    /// Current horizontal content offset and the viewport span, from the
+    /// table's ScrollArea output (for drag edge scrolling).
+    pub hscroll_offset_span: (f32, f32),
+    /// Screen-space left edge of the table viewport (drag edge scrolling
+    /// converts pointer positions through it).
+    pub hscroll_screen_left: f32,
 }
 
 /// One unsaved inserted row: where it splices in, its sparse values
@@ -91,6 +106,11 @@ impl FileState {
             new_rows: BTreeMap::new(),
             next_rowid: total_rows,
             pending_select: None,
+            scroll_to_col: None,
+            hscroll_x: Vec::new(),
+            hscroll_view: (0.0, 0.0),
+            hscroll_offset_span: (0.0, 0.0),
+            hscroll_screen_left: 0.0,
         }
     }
 
@@ -1536,6 +1556,12 @@ impl App {
             } else if row > hi {
                 file.scroll_to_row = Some(ScrollRequest::Edge(row, true));
             }
+        }
+        // Same for columns: reveal the head column when it left the
+        // visible range (the draw pass resolves this against last
+        // frame's column geometry).
+        if dcol != 0 || col != file.selection.as_ref().map(|s| s.head.col).unwrap_or(0) {
+            file.scroll_to_col = Some((col, dcol >= 0));
         }
     }
 

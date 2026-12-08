@@ -26,3 +26,10 @@ egui_extras = "0.37.0"
 rfd = "0.18.0"
 rust_xlsxwriter = "0.102.0"
 serde = { version = "1.0.229", features = ["derive"] }
+
+# pqeditor patch: the table's scroll area pins horizontal scrolling off
+# ([false, vscroll] upstream, in every egui_extras version), which makes
+# columns beyond the right edge unreachable. This vendored copy enables
+# it plus a minimal-scroll x-range hook for column edge scrolling.
+[patch.crates-io]
+egui_extras = { path = "third_party/egui_extras" }
