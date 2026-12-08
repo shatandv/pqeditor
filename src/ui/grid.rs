@@ -75,9 +75,9 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
     let mut offset_override: Option<f32> = None;
     if let Some((col, right)) = file.scroll_to_col.take() {
         if let Some((x0, x1)) = col_content_range(file, &visible_cols, col) {
-            let (_, span) = file.hscroll_offset_span;
+            let (view_offset, span) = file.hscroll_offset_span;
             // Excel: scroll just enough to reveal the new column.
-            offset_override = Some(edge_scroll_offset(x0, x1, span, right));
+            offset_override = edge_scroll_offset(x0, x1, view_offset, span, right);
         }
     } else if file.drag_select.is_some() {
         let (offset, span) = file.hscroll_offset_span;
@@ -529,6 +529,9 @@ fn draw_rownum_cell(
     // clip widened to the table width, so the lines run continuously down
     // the body. No interaction: resizing lives in the header row.
     let g = ui.max_rect();
+    if !file.hscroll_x.is_empty() {
+        file.hscroll_x[0] = (g.left(), g.right());
+    }
     let stroke = ui.style().visuals.widgets.noninteractive.bg_stroke;
     if let Some(&last) = sep_offsets.last() {
         let clip = ui.clip_rect();
@@ -595,6 +598,13 @@ fn draw_cell(
     let (r0, r1, c0, c1) = sel_rect.unwrap_or((u64::MAX, 0, usize::MAX, 0));
     let in_rect = pos >= r0 && pos <= r1 && col >= c0 && col <= c1;
     let head_here = sel_head.is_some_and(|h| h.pos == pos && h.col == col);
+    // Column geometry for the horizontal edge scroll: the cell's content
+    // x-range in the scroll content's coordinate space (constant per
+    // column across rows; every visible row re-records the same value).
+    if col + 1 < file.hscroll_x.len() {
+        let mr = ui.max_rect();
+        file.hscroll_x[col + 1] = (mr.left(), mr.right());
+    }
     if in_rect {
         paint_row_bg(ui, theme::BG_SELECT);
     }
@@ -801,13 +811,24 @@ fn apply_row_events(
 }
 
 /// Excel-style column edge scroll: scroll just enough to bring the
-/// column's content x-range into the viewport span (right moves reveal
-/// the column's right edge, left moves its left edge).
-fn edge_scroll_offset(x0: f32, x1: f32, span: f32, right: bool) -> f32 {
+/// column's content x-range into the viewport. A column already fully
+/// visible is a no-op (None), so single steps never fight the user's
+/// own scrolling; right moves reveal the column's right edge, left
+/// moves its left edge.
+fn edge_scroll_offset(x0: f32, x1: f32, offset: f32, span: f32, right: bool) -> Option<f32> {
+    if span <= 0.0 {
+        return None;
+    }
     if right {
-        (x1 - span).max(0.0)
+        if x1 <= offset + span {
+            return None; // already fully visible
+        }
+        Some((x1 - span).max(0.0))
     } else {
-        x0.max(0.0)
+        if x0 >= offset {
+            return None;
+        }
+        Some(x0.max(0.0))
     }
 }
 
@@ -886,14 +907,21 @@ mod hscroll_tests {
 
     #[test]
     fn edge_scroll_reveals_column_right_edge() {
-        // Viewport 847pt; column c5 spans 834..973: scrolling right must
-        // reveal its right edge.
-        assert!((edge_scroll_offset(834.0, 973.0, 847.0, true) - 126.0).abs() < 0.01);
-        // Fully visible column: no scroll (clamped to 0).
-        assert_eq!(edge_scroll_offset(100.0, 200.0, 847.0, true), 0.0);
+        // Viewport 847pt at offset 0; column c5 spans 834..973: scrolling
+        // right must reveal its right edge.
+        assert!((edge_scroll_offset(834.0, 973.0, 0.0, 847.0, true).unwrap() - 126.0).abs() < 0.01);
+        // Fully visible column: no scroll at all (Excel behavior).
+        assert_eq!(edge_scroll_offset(100.0, 200.0, 0.0, 847.0, true), None);
+        // Already revealed by earlier scrolling: no scroll.
+        assert_eq!(edge_scroll_offset(100.0, 200.0, 150.0, 847.0, true), None);
         // Left move: the column's left edge becomes the view's left edge.
-        assert!((edge_scroll_offset(300.0, 439.0, 847.0, false) - 300.0).abs() < 0.01);
+        assert_eq!(
+            edge_scroll_offset(300.0, 439.0, 400.0, 847.0, false),
+            Some(300.0)
+        );
+        // Left move on a column already left of the viewport start: no scroll.
+        assert_eq!(edge_scroll_offset(300.0, 439.0, 200.0, 847.0, false), None);
         // Column 0: already at the left edge.
-        assert_eq!(edge_scroll_offset(0.0, 139.0, 847.0, false), 0.0);
+        assert_eq!(edge_scroll_offset(0.0, 139.0, 0.0, 847.0, false), None);
     }
 }
